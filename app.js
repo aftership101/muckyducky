@@ -3,6 +3,7 @@
 const $ = id => document.getElementById(id);
 const ui=Object.fromEntries(['dot','status','timer','password','setup','callBtn','muteBtn','endBtn','scanBtn','slotCounts','restoreBtn','error','browserLink','localState','remoteState','diagnostics','remoteAudio'].map(id=>[id,$(id)]));
 const events=[];
+const isiOS=/iPad|iPhone|iPod/.test(navigator.userAgent||'')||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
 const REJOIN_KEY='muckyducky-rejoin-v1';
 const LAST_ROOM_KEY='muckyducky-last-call-room-v1';
 const RECENT_PEERS_KEY='muckyducky-recent-connected-peer-ids-v1';
@@ -119,11 +120,12 @@ function removeExtra(call,reason='closed'){
 const rec=extraCalls.get(call.peer);
 if(!rec||rec.call!==call)return;
 extraCalls.delete(call.peer);
+updateAudioControl();
 const channel=extraData.get(call.peer);
 if(channel){extraData.delete(call.peer);try{channel.close();}catch{}}
 try{rec.audio.pause();rec.audio.srcObject=null;rec.audio.remove();}catch{}
 try{call.close();}catch{}
-extraRetryAt.set(call.peer,Date.now()+9000);
+extraRetryAt.set(call.peer,Date.now()+(/timed out|unavailable|stalled/.test(reason)?60000:9000));
 log('additional audio connection '+reason);
 if(!stopping){
 if(hasConnectedCall())state('connected','live');
@@ -282,6 +284,7 @@ function refresh(){
 window.dispatchEvent(new CustomEvent('muckyducky:presence',{detail:{room:stream?activeRoomPrimary:null,connected:hasConnectedCall(),peerId:peer?.open?peer.id:null}}));
 const t=track();
 updateSlotCounts();
+updateAudioControl();
 ui.scanBtn.hidden=false;ui.scanBtn.disabled=hasConnectedCall()||starting;
 ui.scanBtn.textContent=hasConnectedCall()?'connected':'find waiting participant';
 const slots=Object.entries(targetHistory).map(([k,v])=>k+': '+v).join(', ')||'none';
@@ -309,6 +312,41 @@ function requestAudioSession(){
 const s=navigator.audioSession;
 if(!s)return;
 try{if('type' in s&&s.type!=='play-and-record')s.type='play-and-record';}catch(e){log('audio session request unavailable: '+e.name);}
+}
+/* Safari can report a playing WebRTC stream with no audible hardware output.
+   Reset the routing around microphone capture and support a manual repair tap. */
+function prepareIOSAudioCapture(){
+ if(!isiOS||!navigator.audioSession||!('type' in navigator.audioSession))return;
+ try{navigator.audioSession.type='auto';log('iPhone audio route reset before microphone capture');}
+ catch(e){log('iPhone route preparation unavailable: '+e.name);}
+}
+function recoverIOSAudioRouting(reason){
+ if(!isiOS)return;
+ const s=navigator.audioSession;
+ if(s&&'type' in s){
+  try{s.type='auto';s.type='play-and-record';log('iPhone audio route refreshed: '+reason);}
+  catch(e){log('iPhone route refresh unavailable: '+e.name);}
+ }
+ // Starting a brief silent Web Audio context on a tap can unlock a stuck output.
+ const AudioContextClass=window.AudioContext||window.webkitAudioContext;
+ if(!AudioContextClass)return;
+ try{
+  const ctx=new AudioContextClass();
+  const silence=ctx.createBufferSource();
+  silence.buffer=ctx.createBuffer(1,1,ctx.sampleRate);
+  silence.connect(ctx.destination);
+  silence.start();
+  const started=ctx.resume();started?.catch?.(()=>{});
+  setTimeout(()=>{try{const closed=ctx.close();closed?.catch?.(()=>{});}catch{}},1200);
+  log('iPhone audio output reactivated');
+ }catch(e){log('iPhone audio output reactivation unavailable: '+e.name);}
+}
+function updateAudioControl(){
+ if(!stream){ui.restoreBtn.hidden=true;return;}
+ const extras=[...extraCalls.values()].filter(r=>r.connected&&r.audio.srcObject);
+ if(!ui.remoteAudio.srcObject&&!extras.length){ui.restoreBtn.hidden=true;return;}
+ if(isiOS)ui.restoreBtn.textContent='fix iPhone sound';
+ ui.restoreBtn.hidden=!(isiOS||pendingAudio||ui.remoteAudio.srcObject&&ui.remoteAudio.paused||extras.some(r=>r.audio.paused));
 }
 function canRetryMicrophone(){
 return !stopping&&!!stream&&!document.hidden&&!audioSessionInterrupted&&navigator.onLine!==false;
@@ -339,8 +377,9 @@ if(Date.now()-lastRecoveryAt<3500){scheduleMicRecovery('cooldown');return;}
 recoveryBusy=true;lastRecoveryAt=Date.now();
 let next=null;
 try{
-requestAudioSession();
+if(isiOS)prepareIOSAudioCapture();else requestAudioSession();
 next=await microphone();
+requestAudioSession();
 if(!canRetryMicrophone()||stream?.getAudioTracks()[0]!==old){next.getTracks().forEach(t=>t.stop());return;}
 const replacement=next.getAudioTracks()[0];
 if(!replacement||replacement.readyState!=='live'||replacement.muted){
@@ -373,7 +412,9 @@ playbackCheckAt=0;playbackCheckTime=null;playbackStalledAt=0;playbackRepairCount
 }
 async function repairIncomingPlayback(reason){
 if(playbackRepairBusy||!media?.open||!ui.remoteAudio.srcObject||stopping||document.hidden||audioSessionInterrupted)return;
-if(Date.now()-lastPlaybackRepair<20000||playbackRepairCount>=2)return;
+if(Date.now()-lastPlaybackRepair<20000)return;
+if(playbackRepairCount>=2&&Date.now()-lastPlaybackRepair<120000)return;
+if(Date.now()-lastPlaybackRepair>=120000)playbackRepairCount=0;
 const call=media,original=ui.remoteAudio.srcObject;
 playbackRepairBusy=true;lastPlaybackRepair=Date.now();playbackRepairCount++;
 log('restarting incoming playback ('+reason+'), keeping call');
@@ -451,16 +492,16 @@ s.addEventListener('statechange',syncAudioSession);
 syncAudioSession();
 }
 }
-function closeMedia(){callAttemptAt=0;mediaOpenedAt=0;lastStats=null;lastInboundPackets=null;resetPlaybackTracking();let c=media;media=null;if(c)try{c.close();}catch{}ui.remoteAudio.srcObject=null;ui.restoreBtn.hidden=!connectedExtras().some(r=>r.audio.paused);pendingAudio=false;if(!hasConnectedCall())stopClock();}
+function closeMedia(){callAttemptAt=0;mediaOpenedAt=0;lastStats=null;lastInboundPackets=null;resetPlaybackTracking();let c=media;media=null;if(c)try{c.close();}catch{}ui.remoteAudio.srcObject=null;pendingAudio=false;updateAudioControl();if(!hasConnectedCall())stopClock();}
 function clearTimers(){clearInterval(healthTimer);clearInterval(redialTimer);clearTimeout(roomRetryTimer);clearTimeout(micRetryTimer);clearTimeout(audioResumeTimer);micRetryTimer=audioResumeTimer=null;healthTimer=redialTimer=roomRetryTimer=null;}
 function controls(active){ui.setup.hidden=active;ui.callBtn.hidden=active;ui.muteBtn.hidden=!active;ui.endBtn.hidden=!active;ui.scanBtn.hidden=false;ui.callBtn.disabled=false;ui.scanBtn.textContent='find waiting participant';}
 function teardown(reason='hang up button pressed'){
-stopping=true;epoch++;forgetCall();transmit({type:'exit',reason});userMuted=false;micRetryCount=0;audioSessionInterrupted=false;transportFailedAt=0;log('you: '+reason);clearTimers();for(const c of extraData.values())if(c.open)try{c.send({type:'exit',reason});}catch{}closeMedia();clearExtras();const d=data;data=null;const p=peer;peer=null;if(d||p)setTimeout(()=>{if(d)try{d.close();}catch{}if(p)try{p.destroy();}catch{}},650);if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}ids=null;slot=-1;starting=false;connecting=false;lastRemote=0;remoteReason='';presenceLost=false;hadPresence=false;holdRemote=false;remoteSession=null;remoteDevice=null;dialTargetIndex=0;dialTargetName='none';targetHistory={};occupiedSlots.clear();emptyReports={};manualScan=false;autoRescue=false;directTarget=null;retryCount=0;nextRetry=0;lastAudioFlow=0;remoteAudioInterruptedAt=0;remotePageHidden=false;remoteMicInterrupted=false;localMicInterruptedAt=0;remote('offline');controls(false);ui.muteBtn.textContent='mute';state('offline');problem('');refresh();stopping=false;
+stopping=true;epoch++;forgetCall();transmit({type:'exit',reason});userMuted=false;micRetryCount=0;audioSessionInterrupted=false;transportFailedAt=0;log('you: '+reason);clearTimers();for(const c of extraData.values())if(c.open)try{c.send({type:'exit',reason});}catch{}closeMedia();clearExtras();const d=data;data=null;const p=peer;peer=null;if(d||p)setTimeout(()=>{if(d)try{d.close();}catch{}if(p)try{p.destroy();}catch{}},650);if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}ids=null;slot=-1;starting=false;connecting=false;lastRemote=0;remoteReason='';presenceLost=false;hadPresence=false;holdRemote=false;remoteSession=null;remoteDevice=null;dialTargetIndex=0;dialTargetName='none';targetHistory={};occupiedSlots.clear();emptyReports={};manualScan=false;autoRescue=false;directTarget=null;retryCount=0;nextRetry=0;lastAudioFlow=0;remoteAudioInterruptedAt=0;remotePageHidden=false;remoteMicInterrupted=false;localMicInterruptedAt=0;remote('offline');controls(false);ui.restoreBtn.hidden=true;ui.muteBtn.textContent='mute';state('offline');problem('');refresh();stopping=false;
 }
 async function play(){
 playExtras();
 if(!ui.remoteAudio.srcObject)return;
-try{await ui.remoteAudio.play();pendingAudio=false;ui.restoreBtn.hidden=true;log('audio playing');}
+try{await ui.remoteAudio.play();pendingAudio=false;updateAudioControl();log('audio element playing (output not verified)');}
 catch(e){pendingAudio=true;ui.restoreBtn.hidden=false;log('playback blocked: '+e.name);problem('tap restore audio');}
 }
 function mediaEvents(c){
@@ -477,7 +518,7 @@ if(rtc.connectionState==='closed'&&media===c&&!stopping){closeMedia();state('rec
 rtc.addEventListener('connectionstatechange',check);
 rtc.addEventListener('iceconnectionstatechange',check);
 }
-c.on('stream',s=>{if(media!==c)return;remoteAudioInterruptedAt=0;callAttemptAt=0;mediaOpenedAt=Date.now();retryCount=0;nextRetry=0;lastAudioFlow=Date.now();rememberConnectedPeer(c.peer);resetPlaybackTracking();ui.remoteAudio.srcObject=s;transportFailedAt=0;markTarget(dialTargetName,'connected');for(const t of s.getAudioTracks()){t.addEventListener('mute',()=>{remoteAudioInterruptedAt=Date.now();log('remote microphone temporarily interrupted; preserving call');});t.addEventListener('unmute',()=>{remoteAudioInterruptedAt=0;log('remote track resumed');play();});t.addEventListener('ended',()=>{log('remote audio track ended; requesting a fresh call');if(media===c&&!stopping){closeMedia();state('reconnecting','wait');}});}state('connected','live');holdRemote=false;problem('');relayMesh();if(!data?.open||remoteState==='offline'||remoteState.startsWith('disconnected'))remote('audio connected\ndiagnostics: '+(data?.open?'waiting for status':'connecting')+'\nincoming sound: not yet verified');startClock();play();heartbeat();dialData();});
+c.on('stream',s=>{if(media!==c)return;remoteAudioInterruptedAt=0;callAttemptAt=0;mediaOpenedAt=Date.now();retryCount=0;nextRetry=0;lastAudioFlow=Date.now();rememberConnectedPeer(c.peer);resetPlaybackTracking();ui.remoteAudio.autoplay=true;ui.remoteAudio.playsInline=true;ui.remoteAudio.muted=false;ui.remoteAudio.volume=1;ui.remoteAudio.srcObject=s;updateAudioControl();transportFailedAt=0;markTarget(dialTargetName,'connected');for(const t of s.getAudioTracks()){t.addEventListener('mute',()=>{remoteAudioInterruptedAt=Date.now();log('remote microphone temporarily interrupted; preserving call');});t.addEventListener('unmute',()=>{remoteAudioInterruptedAt=0;log('remote track resumed');play();});t.addEventListener('ended',()=>{log('remote audio track ended; requesting a fresh call');if(media===c&&!stopping){closeMedia();state('reconnecting','wait');}});}state('connected','live');holdRemote=false;problem('');relayMesh();if(!data?.open||remoteState==='offline'||remoteState.startsWith('disconnected'))remote('audio connected\ndiagnostics: '+(data?.open?'waiting for status':'connecting')+'\nincoming sound: not yet verified');startClock();play();heartbeat();dialData();});
 c.on('close',()=>{if(media!==c)return;media=null;ui.remoteAudio.srcObject=null;if(!hasConnectedCall())stopClock();if(!stopping){if(!c.open)advanceTarget('closed before connected');nextRetry=Date.now()+1200;if(hasConnectedCall())state('connected','live');else{state('reconnecting','wait');remote('disconnected\nreason: '+(remoteReason||'unknown; connection ended'));}relayMesh();}});
 c.on('error',e=>{log('media error: '+(e.type||e.message));if(media===c){closeMedia();if(!stopping)state(hasConnectedCall()?'connected':'reconnecting',hasConnectedCall()?'live':'wait');}});
 }
@@ -552,7 +593,7 @@ refresh();ui.localState.textContent+='\naudio quality: '+quality+(lastStats?.rtt
 '\nincoming packets: '+(inbound?.packetsReceived??'unknown')+'\noutgoing packets: '+(outbound?.packetsSent??'unknown')+
 '\ndecoding: '+(lastStats?.emitted==null?'unknown':lastStats.decodedGrowing?'active':'no new frames in last sample')+
 '\nincoming sound: '+(lastStats?.energy==null?'unknown':lastStats.energyGrowing?'detected recently':'quiet / not detected')+
-'\nplayback: '+(ui.remoteAudio.paused?'paused':ui.remoteAudio.readyState<2?'buffering':'playing (not proof of audible sound)')+
+'\nplayback: '+(ui.remoteAudio.paused?'paused':ui.remoteAudio.readyState<2?'buffering':'playing (not proof of audible sound)')+'; session type: '+(navigator.audioSession?.type||'unavailable')+
 '\nplayback restarts: '+playbackRepairCount;
 }catch(e){log('stats unavailable: '+e.name);}finally{statsBusy=false;}
 }
@@ -655,7 +696,7 @@ if(e.type==='unavailable-id'&&index===ids.length-1){occupiedSlots.add('backup');
   roomRetryTimer=setTimeout(()=>{if(ticket===epoch&&!stopping&&!peer&&stream){ids[6]='md-'+ids[0].slice(3,35)+'-r-'+(crypto.randomUUID?.().replace(/-/g,'')||Math.random().toString(36).slice(2));ids[7]='md-'+ids[0].slice(3,35)+'-r-'+(crypto.randomUUID?.().replace(/-/g,'')||Math.random().toString(36).slice(2));openPeer((rescueJoin||autoRescue)?7:6,ticket);}},2500);
   return;
 }
-if(e.type==='peer-unavailable'){if(media&&!media.open){const unavailableId=media.peer;const target=allRoomSlots().find(t=>t.id===unavailableId);if(target){emptyReports[target.label]=Date.now();markTarget(target.label,'empty (server says peer unavailable)');log('slot '+target.label+' not registered at last check');}advanceTarget('empty (not registered)');closeMedia();}if(!media)state(hasConnectedCall()?'connected':'waiting',hasConnectedCall()?'live':'wait');return;}
+if(e.type==='peer-unavailable'){const staleId=[...extraCalls.keys()].find(id=>String(e.message||'').includes(id));if(staleId){const rec=extraCalls.get(staleId);if(rec)removeExtra(rec.call,'peer unavailable');extraRetryAt.set(staleId,Date.now()+90000);discoveredPeers.delete(staleId);log('unregistered third-person ID; pausing retries');return;}if(media&&!media.open){const unavailableId=media.peer;const target=allRoomSlots().find(t=>t.id===unavailableId);if(target){emptyReports[target.label]=Date.now();markTarget(target.label,'empty (server says peer unavailable)');log('slot '+target.label+' not registered at last check');}advanceTarget('empty (not registered)');closeMedia();}if(!media)state(hasConnectedCall()?'connected':'waiting',hasConnectedCall()?'live':'wait');return;}
 if(['network','server-error','socket-error','socket-closed','disconnected'].includes(e.type)){if(!hasConnectedCall())state('reconnecting','wait');return;}
 problem('connection: '+e.type);
 });
@@ -712,15 +753,16 @@ ids=newIds;clearExtras();directTarget=requestedPeer;dialTargetIndex=0;remoteDevi
 refreshRejoinActive=isReturnToRoom;
 sessionId=crypto.randomUUID?.()||String(Date.now())+'-'+Math.random().toString(36).slice(2);
 if(isReturnToRoom)log('returning to existing room with new call session');
-watchAudioSession();
+prepareIOSAudioCapture();
 const acquired=await microphone();
 if(ticket!==epoch){acquired.getTracks().forEach(t=>t.stop());return;}
 stream=acquired;
+watchAudioSession();
 userMuted=!!options.muted;
 const t=track();if(t)t.enabled=!userMuted;
 ui.muteBtn.textContent=userMuted?'unmute':'mute';
 activeRoomPrimary=requestedPeer?null:ids[0];if(!requestedPeer){rememberCall();markRoomJoined(ids[0]);}
-watchMicrophone(stream);controls(true);ui.restoreBtn.textContent='restore audio';ui.restoreBtn.hidden=true;refresh();if(rescueJoin){log('rescue join: using fresh ID, calling existing A/B slots without claiming them');state('finding existing call','wait');manualScan=true;openPeer(ids.length-1,ticket);}else if(requestedPeer){log('joining a reported waiting peer directly (no room password)');state('connecting to waiting peer','wait');openPeer(ids.length-1,ticket);}else openPeer(0,ticket);
+watchMicrophone(stream);controls(true);ui.restoreBtn.textContent=isiOS?'fix iPhone sound':'restore audio';ui.restoreBtn.hidden=true;refresh();if(rescueJoin){log('rescue join: using fresh ID, calling existing A/B slots without claiming them');state('finding existing call','wait');manualScan=true;openPeer(ids.length-1,ticket);}else if(requestedPeer){log('joining a reported waiting peer directly (no room password)');state('connecting to waiting peer','wait');openPeer(ids.length-1,ticket);}else openPeer(0,ticket);
 }catch(e){
 if(options.auto){
 state('tap to rejoin','wait');
@@ -764,19 +806,25 @@ refresh();
 });
 ui.restoreBtn.addEventListener('click',()=>{
 if(!stream&&!peer){const saved=readSavedCall();if(saved){begin(true,{roomPrimary:saved.roomPrimary,muted:!!saved.muted,auto:true});return;}}
-requestAudioSession();play();if(track()?.muted||track()?.readyState==='ended')scheduleMicRecovery('manual restore',true);
+if(isiOS&&stream){
+  recoverIOSAudioRouting('restore button');
+  const reattach=a=>{if(!a.srcObject)return;const original=a.srcObject;try{a.pause();a.srcObject=null;a.muted=false;a.volume=1;a.srcObject=original;}catch(e){log('audio reattach: '+e.name);}};
+  reattach(ui.remoteAudio);
+  for(const rec of extraCalls.values())if(rec.connected)reattach(rec.audio);
+ }
+ requestAudioSession();play();if(track()?.muted||track()?.readyState==='ended')scheduleMicRecovery('manual restore',true);
 });
-document.addEventListener('visibilitychange',()=>{log('page '+document.visibilityState);heartbeat();if(document.hidden){clearTimeout(micRetryTimer);micRetryTimer=null;}else resumeCall('page visible');});
+document.addEventListener('visibilitychange',()=>{log('page '+document.visibilityState);heartbeat();if(document.hidden){clearTimeout(micRetryTimer);micRetryTimer=null;}else{resumeCall('page visible');if(isiOS&&ui.remoteAudio.srcObject)repairIncomingPlayback('returned to Safari');}});
 window.addEventListener('pagehide',()=>{log('pagehide: navigation, tab closure, or browser suspension (unknown)');});
 window.addEventListener('pageshow',()=>{log('page resumed');refresh();resumeCall('page shown');});
 window.addEventListener('focus',()=>{if(stream)resumeCall('window focused');});
 window.addEventListener('online',()=>{log('internet reported online');heartbeat();resumeCall('network online');});
 window.addEventListener('offline',()=>{log('internet reported offline');quality='degraded';heartbeat();});
-navigator.mediaDevices?.addEventListener?.('devicechange',()=>{log('audio devices changed');refresh();resumeCall('audio device changed');});
+navigator.mediaDevices?.addEventListener?.('devicechange',()=>{log('audio devices changed');refresh();resumeCall('audio device changed');if(isiOS&&ui.remoteAudio.srcObject)repairIncomingPlayback('audio device changed');});
 ui.remoteAudio.addEventListener('pause',()=>{if(media&&!playbackRepairBusy){log('remote playback paused');scheduleAudioResume('playback paused');}});
 ui.remoteAudio.addEventListener('stalled',()=>{if(media){log('incoming media playback stalled');scheduleAudioResume('stalled event');}});
 ui.remoteAudio.addEventListener('waiting',()=>{if(media)log('incoming media buffering');});
-ui.remoteAudio.addEventListener('playing',()=>{pendingAudio=false;ui.restoreBtn.hidden=true;});
+ui.remoteAudio.addEventListener('playing',()=>{pendingAudio=false;updateAudioControl();});
 ui.remoteAudio.addEventListener('error',()=>{log('audio element error');ui.restoreBtn.hidden=false;scheduleAudioResume('audio error');});
 window.addEventListener('error',e=>problem('script error: '+e.message));
 window.addEventListener('unhandledrejection',e=>problem('error: '+(e.reason?.message||String(e.reason))));
