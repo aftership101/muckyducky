@@ -64,6 +64,7 @@ let nextExtraAttemptAt=0,lastMeshAnnouncement=0;
 let healthTimer=null,redialTimer=null,clockTimer=null,startedAt=0,lastRemote=0,lastHeartbeat=0,remoteReason='',remoteState='offline',pendingAudio=false,callAttemptAt=0,dataAttemptAt=0;
 let recoveryBusy=false,lastRecoveryAt=0,peerRetryAt=0,roomRetryTimer=null,presenceLost=false,hadPresence=false,mediaOpenedAt=0;
 let playbackCheckAt=0,playbackCheckTime=null,playbackStalledAt=0,lastPlaybackRepair=0,playbackRepairCount=0,inboundStalledAt=0,lastTransportRepair=0,playbackRepairBusy=false;
+let mediaRepairAttempts=0,lastMediaRepairAt=0,mediaPathVerified=false,mediaPathNote='not checked',cachedIceServers=null;
 let lastStats=null,statsBusy=false,quality='unknown',retryCount=0,nextRetry=0,holdRemote=false,lastAudioFlow=0,lastInboundPackets=null,remoteSession=null,sessionId=crypto.randomUUID?.()||String(Date.now())+'-'+Math.random().toString(36).slice(2),recoveryMode=false,heartbeatAt=0,remoteAudioInterruptedAt=0,remotePageHidden=false,remoteMicInterrupted=false,localMicInterruptedAt=0,userMuted=false,micRetryTimer=null,micRetryCount=0,audioSessionState='unknown',audioSessionInterrupted=false,audioResumeTimer=null,transportFailedAt=0;
 function log(m){events.push(new Date().toLocaleTimeString()+'  '+m);if(events.length>100)events.shift();ui.diagnostics.textContent=events.join('\n');}
 function state(m,t=''){if(ui.status.textContent!==m)log(m);ui.status.textContent=m;ui.dot.className='dot '+t;}
@@ -348,6 +349,27 @@ function updateAudioControl(){
  if(isiOS)ui.restoreBtn.textContent='fix iPhone sound';
  ui.restoreBtn.hidden=!(isiOS||pendingAudio||ui.remoteAudio.srcObject&&ui.remoteAudio.paused||extras.some(r=>r.audio.paused));
 }
+/* Public Open Relay Project static-auth TURN is optional transport for iPhones.
+   Only our browser needs TURN: an unchanged remote browser can accept its candidate.
+   WebRTC protects media with DTLS-SRTP, including on a relay. */
+async function callIceServers(){
+ if(cachedIceServers)return cachedIceServers;
+ const stun=[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'}];
+ if(!isiOS)return stun;
+ try{
+  const username=String(Math.floor(Date.now()/1000)+86400)+':muckyducky';
+  const key=await crypto.subtle.importKey('raw',new TextEncoder().encode('openrelayprojectsecret'),{name:'HMAC',hash:'SHA-1'},false,['sign']);
+  const sig=await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(username));
+  const credential=btoa(String.fromCharCode(...new Uint8Array(sig)));
+  cachedIceServers=[...stun,{urls:[
+   'turn:staticauth.openrelay.metered.ca:80?transport=udp',
+   'turn:staticauth.openrelay.metered.ca:80?transport=tcp',
+   'turns:staticauth.openrelay.metered.ca:443?transport=tcp'
+  ],username,credential}];
+  log('TURN relay fallback available on this iPhone (whether ICE uses it is not yet known)');
+  return cachedIceServers;
+ }catch(e){log('TURN credentials unavailable: '+(e.name||e.message));return stun;}
+}
 function canRetryMicrophone(){
 return !stopping&&!!stream&&!document.hidden&&!audioSessionInterrupted&&navigator.onLine!==false;
 }
@@ -496,7 +518,7 @@ function closeMedia(){callAttemptAt=0;mediaOpenedAt=0;lastStats=null;lastInbound
 function clearTimers(){clearInterval(healthTimer);clearInterval(redialTimer);clearTimeout(roomRetryTimer);clearTimeout(micRetryTimer);clearTimeout(audioResumeTimer);micRetryTimer=audioResumeTimer=null;healthTimer=redialTimer=roomRetryTimer=null;}
 function controls(active){ui.setup.hidden=active;ui.callBtn.hidden=active;ui.muteBtn.hidden=!active;ui.endBtn.hidden=!active;ui.scanBtn.hidden=false;ui.callBtn.disabled=false;ui.scanBtn.textContent='find waiting participant';}
 function teardown(reason='hang up button pressed'){
-stopping=true;epoch++;forgetCall();transmit({type:'exit',reason});userMuted=false;micRetryCount=0;audioSessionInterrupted=false;transportFailedAt=0;log('you: '+reason);clearTimers();for(const c of extraData.values())if(c.open)try{c.send({type:'exit',reason});}catch{}closeMedia();clearExtras();const d=data;data=null;const p=peer;peer=null;if(d||p)setTimeout(()=>{if(d)try{d.close();}catch{}if(p)try{p.destroy();}catch{}},650);if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}ids=null;slot=-1;starting=false;connecting=false;lastRemote=0;remoteReason='';presenceLost=false;hadPresence=false;holdRemote=false;remoteSession=null;remoteDevice=null;dialTargetIndex=0;dialTargetName='none';targetHistory={};occupiedSlots.clear();emptyReports={};manualScan=false;autoRescue=false;directTarget=null;retryCount=0;nextRetry=0;lastAudioFlow=0;remoteAudioInterruptedAt=0;remotePageHidden=false;remoteMicInterrupted=false;localMicInterruptedAt=0;remote('offline');controls(false);ui.restoreBtn.hidden=true;ui.muteBtn.textContent='mute';state('offline');problem('');refresh();stopping=false;
+stopping=true;epoch++;forgetCall();transmit({type:'exit',reason});userMuted=false;micRetryCount=0;audioSessionInterrupted=false;transportFailedAt=0;log('you: '+reason);clearTimers();for(const c of extraData.values())if(c.open)try{c.send({type:'exit',reason});}catch{}closeMedia();clearExtras();const d=data;data=null;const p=peer;peer=null;if(d||p)setTimeout(()=>{if(d)try{d.close();}catch{}if(p)try{p.destroy();}catch{}},650);if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}ids=null;slot=-1;starting=false;connecting=false;lastRemote=0;remoteReason='';presenceLost=false;hadPresence=false;holdRemote=false;remoteSession=null;remoteDevice=null;mediaRepairAttempts=0;lastMediaRepairAt=0;mediaPathVerified=false;mediaPathNote='not checked';dialTargetIndex=0;dialTargetName='none';targetHistory={};occupiedSlots.clear();emptyReports={};manualScan=false;autoRescue=false;directTarget=null;retryCount=0;nextRetry=0;lastAudioFlow=0;remoteAudioInterruptedAt=0;remotePageHidden=false;remoteMicInterrupted=false;localMicInterruptedAt=0;remote('offline');controls(false);ui.restoreBtn.hidden=true;ui.muteBtn.textContent='mute';state('offline');problem('');refresh();stopping=false;
 }
 async function play(){
 playExtras();
@@ -518,7 +540,7 @@ if(rtc.connectionState==='closed'&&media===c&&!stopping){closeMedia();state('rec
 rtc.addEventListener('connectionstatechange',check);
 rtc.addEventListener('iceconnectionstatechange',check);
 }
-c.on('stream',s=>{if(media!==c)return;remoteAudioInterruptedAt=0;callAttemptAt=0;mediaOpenedAt=Date.now();retryCount=0;nextRetry=0;lastAudioFlow=Date.now();rememberConnectedPeer(c.peer);resetPlaybackTracking();ui.remoteAudio.autoplay=true;ui.remoteAudio.playsInline=true;ui.remoteAudio.muted=false;ui.remoteAudio.volume=1;ui.remoteAudio.srcObject=s;updateAudioControl();transportFailedAt=0;markTarget(dialTargetName,'connected');for(const t of s.getAudioTracks()){t.addEventListener('mute',()=>{remoteAudioInterruptedAt=Date.now();log('remote microphone temporarily interrupted; preserving call');});t.addEventListener('unmute',()=>{remoteAudioInterruptedAt=0;log('remote track resumed');play();});t.addEventListener('ended',()=>{log('remote audio track ended; requesting a fresh call');if(media===c&&!stopping){closeMedia();state('reconnecting','wait');}});}state('connected','live');holdRemote=false;problem('');relayMesh();if(!data?.open||remoteState==='offline'||remoteState.startsWith('disconnected'))remote('audio connected\ndiagnostics: '+(data?.open?'waiting for status':'connecting')+'\nincoming sound: not yet verified');startClock();play();heartbeat();dialData();});
+c.on('stream',s=>{if(media!==c)return;remoteAudioInterruptedAt=0;callAttemptAt=0;mediaOpenedAt=Date.now();mediaPathVerified=false;mediaPathNote='negotiating';retryCount=0;nextRetry=0;lastAudioFlow=Date.now();rememberConnectedPeer(c.peer);resetPlaybackTracking();ui.remoteAudio.autoplay=true;ui.remoteAudio.playsInline=true;ui.remoteAudio.muted=false;ui.remoteAudio.volume=1;ui.remoteAudio.srcObject=s;updateAudioControl();transportFailedAt=0;markTarget(dialTargetName,'connected');for(const t of s.getAudioTracks()){t.addEventListener('mute',()=>{remoteAudioInterruptedAt=Date.now();log('remote microphone temporarily interrupted; preserving call');});t.addEventListener('unmute',()=>{remoteAudioInterruptedAt=0;log('remote track resumed');play();});t.addEventListener('ended',()=>{log('remote audio track ended; requesting a fresh call');if(media===c&&!stopping){closeMedia();state('reconnecting','wait');}});}state('connected','live');holdRemote=false;problem('');relayMesh();if(!data?.open||remoteState==='offline'||remoteState.startsWith('disconnected'))remote('audio connected\ndiagnostics: '+(data?.open?'waiting for status':'connecting')+'\nincoming sound: not yet verified');startClock();play();heartbeat();dialData();});
 c.on('close',()=>{if(media!==c)return;media=null;ui.remoteAudio.srcObject=null;if(!hasConnectedCall())stopClock();if(!stopping){if(!c.open)advanceTarget('closed before connected');nextRetry=Date.now()+1200;if(hasConnectedCall())state('connected','live');else{state('reconnecting','wait');remote('disconnected\nreason: '+(remoteReason||'unknown; connection ended'));}relayMesh();}});
 c.on('error',e=>{log('media error: '+(e.type||e.message));if(media===c){closeMedia();if(!stopping)state(hasConnectedCall()?'connected':'reconnecting',hasConnectedCall()?'live':'wait');}});
 }
@@ -559,13 +581,54 @@ function dialData(){
 if(stopping||!peer?.open||data||!media?.open||!media.peer)return;
 try{dataAttemptAt=Date.now();log('connecting diagnostics to current audio peer');watchData(peer.connect(media.peer,{reliable:true}));}catch(e){log('data dial failed: '+e.message);}
 }
+/* A remote stream event does not prove either direction is carrying audio.
+   Rejoin the same device with fresh metadata; the other participant need not reload. */
+function repairDeadMedia(reason,manual=false){
+ if(stopping||!stream||!peer?.open||!media?.open||document.hidden||audioSessionInterrupted)return false;
+ if(connectedExtras().length)return false;
+ const now=Date.now(),delays=[14000,23000,40000,65000,100000,150000];
+ const delay=delays[Math.min(mediaRepairAttempts,delays.length-1)];
+ if(!manual&&lastMediaRepairAt&&now-lastMediaRepairAt<delay)return false;
+ if(manual&&lastMediaRepairAt&&now-lastMediaRepairAt<2500)return false;
+ const oldPeer=media.peer;
+ if(!oldPeer||!isSameRoomPeer(oldPeer)&&!directTarget)return false;
+ lastMediaRepairAt=now;mediaRepairAttempts++;
+ mediaPathVerified=false;mediaPathNote='rebuilding RTP';
+ log('no usable WebRTC audio ('+reason+'); redialing the SAME participant without asking them to reload');
+ if(isSameRoomPeer(oldPeer))rememberConnectedPeer(oldPeer);
+ refreshRejoinActive=true;manualScan=true;holdRemote=false;autoRescue=true;
+ sessionId=crypto.randomUUID?.()||String(Date.now())+'-'+Math.random().toString(36).slice(2);
+ closeMedia();
+ const oldData=data;data=null;dataAttemptAt=0;
+ if(oldData)try{oldData.close();}catch{}
+ dialTargetIndex=0;nextRetry=0;retryCount=0;
+ state('repairing audio','wait');
+ remote('reconnecting existing participant\nreason: RTP never started; no reload needed');
+ if(peer?.open)dial();
+ return true;
+}
 async function inspectAudio(){
 if(statsBusy||!media?.peerConnection||stopping)return;
-const pc=media.peerConnection;if(pc.connectionState==='closed')return;
+const currentCall=media,pc=currentCall.peerConnection;if(pc.connectionState==='closed')return;
 statsBusy=true;
 try{
 const reports=await pc.getStats();let inbound=null,outbound=null,loss=0,jitter=0,rtt=null;
 reports.forEach(x=>{if(x.type==='inbound-rtp'&&(x.kind==='audio'||x.mediaType==='audio'))inbound=x;if(x.type==='outbound-rtp'&&(x.kind==='audio'||x.mediaType==='audio'))outbound=x;if(x.type==='candidate-pair'&&x.state==='succeeded'&&x.currentRoundTripTime!=null)rtt=x.currentRoundTripTime;});
+ if(media!==currentCall||stopping)return;
+ const inboundPackets=typeof inbound?.packetsReceived==='number'?inbound.packetsReceived:null;
+ const outboundPackets=typeof outbound?.packetsSent==='number'?outbound.packetsSent:null;
+ const pathHealthy=inboundPackets!==null&&inboundPackets>0&&(outboundPackets===null||outboundPackets>0);
+ if(pathHealthy){mediaPathVerified=true;mediaPathNote='RTP received';mediaRepairAttempts=0;lastMediaRepairAt=0;}
+ const elapsed=mediaOpenedAt?Date.now()-mediaOpenedAt:0;
+ const ice=pc.iceConnectionState,transport=pc.connectionState;
+ const noInbound=inboundPackets===null||inboundPackets===0,noOutbound=outboundPackets===0;
+ if(isiOS&&elapsed>16000&&!mediaPathVerified&&!userMuted&&!remotePageHidden&&!remoteMicInterrupted&&!document.hidden&&!audioSessionInterrupted&&
+    ((noInbound&&noOutbound)||(noInbound&&['failed','disconnected'].includes(ice))||
+    (noInbound&&['failed','disconnected'].includes(transport)))){
+    mediaPathNote='RTP absent — reconnecting';
+    if(repairDeadMedia('incoming '+String(inboundPackets)+', outgoing '+String(outboundPackets)+', ICE '+ice))return;
+ }
+ mediaPathNote=mediaPathVerified?'RTP received':elapsed>7000?'waiting for RTP / ICE '+ice:'negotiating';
 if(inbound){let count=inbound.packetsReceived||0;loss=inbound.packetsLost||0;jitter=inbound.jitter||0;
 if(lastInboundPackets===null||count>lastInboundPackets)lastAudioFlow=Date.now();
 lastInboundPackets=count;
@@ -587,14 +650,16 @@ const previous=lastStats?.quality;if(quality!==previous)log('audio flow: '+quali
 lastStats={quality,packets:count,loss,jitter,rtt,energy,emitted,level,energyGrowing,decodedGrowing};
 }else{
  quality='unknown (no inbound audio stats)';
- if(media?.open&&mediaOpenedAt&&Date.now()-mediaOpenedAt>12000)remote('audio connected\nincoming RTP: not confirmed');
+ if(media?.open&&mediaOpenedAt&&Date.now()-mediaOpenedAt>12000)remote('audio stream attached\nincoming RTP: NOT CONFIRMED\nICE: '+(pc.iceConnectionState||'unknown'));
 }
 refresh();ui.localState.textContent+='\naudio quality: '+quality+(lastStats?.rtt!=null?'\nRTT: '+Math.round(lastStats.rtt*1000)+'ms':'')+
 '\nincoming packets: '+(inbound?.packetsReceived??'unknown')+'\noutgoing packets: '+(outbound?.packetsSent??'unknown')+
 '\ndecoding: '+(lastStats?.emitted==null?'unknown':lastStats.decodedGrowing?'active':'no new frames in last sample')+
 '\nincoming sound: '+(lastStats?.energy==null?'unknown':lastStats.energyGrowing?'detected recently':'quiet / not detected')+
 '\nplayback: '+(ui.remoteAudio.paused?'paused':ui.remoteAudio.readyState<2?'buffering':'playing (not proof of audible sound)')+'; session type: '+(navigator.audioSession?.type||'unavailable')+
-'\nplayback restarts: '+playbackRepairCount;
+'\nplayback restarts: '+playbackRepairCount+
+'\nwebrtc: '+(pc.connectionState||'unknown')+'; ICE: '+(pc.iceConnectionState||'unknown')+
+'\nmedia transport: '+mediaPathNote;
 }catch(e){log('stats unavailable: '+e.name);}finally{statsBusy=false;}
 }
 function peerReady(p,index,ticket){
@@ -701,10 +766,15 @@ if(['network','server-error','socket-error','socket-closed','disconnected'].incl
 problem('connection: '+e.type);
 });
 }
-function openPeer(index,ticket){
-if(stopping||ticket!==epoch||!stream)return;
-try{clearTimeout(roomRetryTimer);roomRetryTimer=null;const p=new Peer(ids[index],{debug:0,config:{iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'}]}});peer=p;peerReady(p,index,ticket);}
-catch(e){problem('signaling setup failed: '+e.message);}
+async function openPeer(index,ticket){
+ if(stopping||ticket!==epoch||!stream)return;
+ const iceServers=await callIceServers();
+ if(stopping||ticket!==epoch||!stream)return;
+ try{
+  clearTimeout(roomRetryTimer);roomRetryTimer=null;
+  const p=new Peer(ids[index],{debug:0,config:{iceServers}});
+  peer=p;peerReady(p,index,ticket);
+ }catch(e){problem('signaling setup failed: '+e.message);}
 }
 async function microphone(){
 const supported=navigator.mediaDevices.getSupportedConstraints?.()||{};
@@ -807,6 +877,9 @@ refresh();
 ui.restoreBtn.addEventListener('click',()=>{
 if(!stream&&!peer){const saved=readSavedCall();if(saved){begin(true,{roomPrimary:saved.roomPrimary,muted:!!saved.muted,auto:true});return;}}
 if(isiOS&&stream){
+  if(media?.open&&!mediaPathVerified&&mediaOpenedAt&&Date.now()-mediaOpenedAt>3000){
+   if(repairDeadMedia('manual iPhone sound repair',true))return;
+  }
   recoverIOSAudioRouting('restore button');
   const reattach=a=>{if(!a.srcObject)return;const original=a.srcObject;try{a.pause();a.srcObject=null;a.muted=false;a.volume=1;a.srcObject=original;}catch(e){log('audio reattach: '+e.name);}};
   reattach(ui.remoteAudio);
