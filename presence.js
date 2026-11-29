@@ -12,6 +12,7 @@ let adminMode=false,adminPeer=null,adminViewer=false,adminConnection=null;
 let reporterPeer=null,reporterConnection=null,reporterLastDial=0,reporterLastSent=0;
 let roomPrimary=null,roomTag=null,roomGeneration=0,mediaConnected=false,mediaPeerId=null;
 let lastAdminConnection=0,lastSnapshot=null,adminLastDial=0;
+let adminCreatedAt=0,adminRecoveredAt=0,viewerLastRequestedAt=0,reporterCreatedAt=0;
 const session=(()=>{
 try {
   let id=sessionStorage.getItem('muckyducky-presence-tab-v1');
@@ -25,7 +26,7 @@ function clearReporter(){
   try{reporterConnection?.close();}catch{}
   reporterConnection=null;
   try{reporterPeer?.destroy();}catch{}
-  reporterPeer=null;reporterLastDial=0;reporterLastSent=0;
+  reporterPeer=null;reporterLastDial=0;reporterLastSent=0;reporterCreatedAt=0;
 }
 function onPresence(d){
   const next=typeof d?.room==='string'&&/^md-[a-f0-9]{42}-a$/.test(d.room)?d.room:null;
@@ -53,8 +54,15 @@ function sendReport(){
 }
 function ensureReporter(){
   if(adminMode||!roomTag)return;
+  // Mobile Safari may leave a PeerJS socket half-open after suspension.
+  if(reporterPeer&&!reporterPeer.open&&reporterCreatedAt&&Date.now()-reporterCreatedAt>20000){
+    clearReporter();
+  }
+  if(reporterPeer?.disconnected&&!reporterPeer.destroyed){
+    try{reporterPeer.reconnect();}catch{}
+  }
   if(!reporterPeer||reporterPeer.destroyed){
-    try{reporterPeer=new Peer(undefined,{debug:0});}catch{return;}
+    try{reporterPeer=new Peer(undefined,{debug:0});reporterCreatedAt=Date.now();}catch{return;}
     const p=reporterPeer;
     p.on('open',()=>{if(reporterPeer===p)ensureReporter();});
     p.on('error',e=>{
@@ -120,6 +128,17 @@ function render(snapshot){
   if(!adminMode||!snapshot)return;
   const rooms=Array.isArray(snapshot.rooms)?snapshot.rooms:[];
   const participants=Number(snapshot.participants)||0,connected=Number(snapshot.connected)||0;
+  // "Collecting room reports" was a permanent message even after reports arrived.
+  // Explain the real collector state, including genuinely empty snapshots.
+  if(adminPeer?.open){
+    if(participants){
+      setStatus('Live — '+rooms.length+' room'+(rooms.length===1?'':'s')+
+        ', '+participants+' participant'+(participants===1?'':'s')+
+        ' reporting ('+connected+' in calls).');
+    }else{
+      setStatus('Live — 0 rooms reporting. Other browsers must have this site open to appear.');
+    }
+  }
   const soloUnverified=rooms.filter(r=>r.participants===1&&r.connected===1).length;
   const counts=[['Rooms reporting',rooms.length],['Rooms with call reports',rooms.filter(r=>(r.connected||0)>0).length],
     ['Participants reporting',participants],['Reporting a call',connected],['Reporting waiting',Math.max(0,participants-connected)],
@@ -203,11 +222,11 @@ function stopAdminPeer(){
   try{adminPeer?.destroy();}catch{}adminPeer=null;
   for(const c of connections)try{c.close();}catch{}
   connections.clear();reports.clear();
-  adminViewer=false;adminLastDial=0;lastSnapshot=null;
+  adminViewer=false;adminLastDial=0;lastSnapshot=null;viewerLastRequestedAt=0;adminCreatedAt=0;
 }
 function startAdminViewer(){
   if(!adminMode)return;
-  adminViewer=true;
+  adminViewer=true;adminCreatedAt=Date.now();
   setStatus('Connecting to the active admin collector…');
   try{adminPeer=new Peer(undefined,{debug:0});}
   catch{setStatus('Admin collector unavailable.');return;}
@@ -228,21 +247,21 @@ function connectViewer(){
   adminLastDial=Date.now();
   try{
     const c=adminPeer.connect(HUB_ID,{reliable:true});adminConnection=c;
-    c.on('open',()=>{if(adminConnection!==c)return;setStatus('Live — receiving reported activity');c.send({type:'view'});});
+    c.on('open',()=>{if(adminConnection!==c)return;setStatus('Connected — requesting room reports…');viewerLastRequestedAt=Date.now();c.send({type:'view'});});
     c.on('data',m=>{if(adminConnection!==c||m?.type!=='snapshot')return;lastSnapshot=Date.now();render(m);});
     c.on('close',()=>{if(adminConnection===c){adminConnection=null;setStatus('Collector disconnected; retrying…');}});
     c.on('error',()=>{if(adminConnection===c)adminConnection=null;});
   }catch{adminConnection=null;}
 }
 function startAdminHost(){
-  setStatus('Starting live presence collector…');
+  adminCreatedAt=Date.now();
+  setStatus('Connecting to live presence collector…');
   try{adminPeer=new Peer(HUB_ID,{debug:0});}
   catch{setStatus('Could not start the collector.');return;}
   const p=adminPeer;
   p.on('open',()=>{
     if(!adminMode||adminPeer!==p){p.destroy();return;}
     adminViewer=false;
-    setStatus('Live — collecting room reports');
     p.on('connection',onHostConnection);
     broadcast();
   });
@@ -255,6 +274,57 @@ function startAdminHost(){
     setStatus('Collector signaling error ('+e.type+').');
   });
   p.on('disconnected',()=>{if(adminMode&&adminPeer===p&&!p.destroyed)try{p.reconnect();}catch{}});
+}
+function recoverAdminAfterResume(){
+  if(document.hidden)return;
+  if(adminMode){
+    if(!adminPeer||adminPeer.destroyed){
+      setStatus('Reconnecting admin collector after Safari resumed…');
+      startAdminHost();
+    }else if(adminPeer.disconnected){
+      try{adminPeer.reconnect();}catch{}
+    }else if(adminPeer.open){
+      if(adminViewer)connectViewer();
+      else broadcast();
+    }
+  }else if(roomTag){
+    ensureReporter();
+  }
+}
+function monitorAdmin(){
+  if(!adminMode||document.hidden)return;
+  const now=Date.now();
+  if(!adminPeer||adminPeer.destroyed||
+    (!adminPeer.open&&adminCreatedAt&&now-adminCreatedAt>16000)){
+    // Recover when iOS discarded the WebSocket without firing a close event.
+    if(now-adminRecoveredAt>14000){
+      adminRecoveredAt=now;
+      stopAdminPeer();
+      startAdminHost(); // ID collision automatically switches to viewer.
+    }
+    return;
+  }
+  if(adminPeer.disconnected){
+    try{adminPeer.reconnect();}catch{}
+  }
+  if(!adminPeer.open)return;
+  if(!adminViewer){broadcast();return;}
+  if(!adminConnection?.open){
+    connectViewer();
+    return;
+  }
+  if(!lastSnapshot||now-lastSnapshot>12000){
+    if(now-viewerLastRequestedAt>7000){
+      viewerLastRequestedAt=now;
+      try{adminConnection.send({type:'view'});}catch{}
+    }
+  }
+  if(lastSnapshot&&now-lastSnapshot>STALE_MS){
+    setStatus('Collector is not responding — reconnecting for fresh reports…');
+    try{adminConnection.close();}catch{}
+    adminConnection=null;lastSnapshot=null;
+    connectViewer();
+  }
 }
 function openAdmin(){
   if(adminMode)return;
@@ -276,13 +346,13 @@ $('closeAdmin').addEventListener('click',closeAdmin);
 window.addEventListener('muckyducky:admin-open',openAdmin);
 window.addEventListener('muckyducky:presence',e=>onPresence(e.detail));
 setInterval(()=>{
-  if(adminMode){
-    if(!adminViewer&&adminPeer?.open)broadcast();
-    else if(adminViewer) {
-      if(adminPeer?.open)connectViewer();
-      if(lastSnapshot&&Date.now()-lastSnapshot>STALE_MS)setStatus('Live data is stale; reconnecting…');
-    }
-  }else ensureReporter();
+  if(adminMode)monitorAdmin();
+  else ensureReporter();
 },TICK_MS);
+// iPhone Safari can enter the back-forward cache or suspend networking.
 window.addEventListener('pagehide',()=>{clearReporter();stopAdminPeer();});
+window.addEventListener('pageshow',recoverAdminAfterResume);
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden)recoverAdminAfterResume();
+});
 })();
